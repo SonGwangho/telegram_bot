@@ -210,7 +210,7 @@ KEYWORD_RESPONSES: dict[str, KeywordResponse | KeywordHandler] = {
     "!근태": handle_attendance,
     "생존신고": (5213822462, "홍 윤기", "생존신고 바람"),
     "고둥아": (None, None, "저 켜져 있어요."),
-    "일정달력": (None, None, "https://gwangho.vercel.app/info/fitness?device=pc"),
+    "일정달력": (None, None, "https://gwangho.vercel.app/info/fitness"),
     "집합": handle_mention_response,
     "메타버스": (None, None, "https://company.gwangho.party"),
     "회사": (None, None, "https://company.gwangho.party"),

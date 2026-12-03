@@ -6,7 +6,9 @@ from datetime import datetime
 
 import requests
 from telegram import Message
+from telegram.constants import ChatType
 
+import fitness
 import storage
 from appointment import SEOUL_TIMEZONE
 from config import attendance_api_url
@@ -111,6 +113,29 @@ async def handle_attendance(message: Message) -> None:
     await telegram_bot.send_message(chat_id=message.chat_id, text=text, parse_mode=None)
 
 
+async def handle_my_fitness_schedule(message: Message) -> None:
+    user = message.from_user
+    if user is None or user.is_bot or message.sender_chat is not None:
+        return
+    bot = message.get_bot()
+    if message.chat.type != ChatType.PRIVATE:
+        await fitness.send_plain_message(bot, message.chat_id, "봇과의 개인 채팅에서 내일정을 입력해 주세요.")
+        return
+
+    telegram_id = str(user.id)
+    try:
+        registered = await asyncio.to_thread(fitness.find_registered_user, telegram_id)
+        if registered is None:
+            text = "먼저 /reg 이름 생년월일(YYYYMMDD)로 등록해 주세요."
+        else:
+            schedule = await asyncio.to_thread(fitness.fetch_latest_schedule, telegram_id)
+            text = fitness.format_schedule(schedule) if schedule else "예정된 일정이 없습니다."
+    except (fitness.FitnessScheduleError, OSError, ValueError) as error:
+        logger.warning("개인 일정 조회 실패 (%s)", type(error).__name__)
+        text = "일정을 조회하지 못했습니다."
+    await fitness.send_plain_message(bot, message.chat_id, text)
+
+
 async def handle_url_shortening(message: Message, text: str) -> None:
     result = await asyncio.to_thread(MyUtils.urlShortening, text)
     answer = f"{html.escape(result['title'])}\n단축 URL: {html.escape(result['url'])}"
@@ -208,6 +233,7 @@ KEYWORD_RESPONSES: dict[str, KeywordResponse | KeywordHandler] = {
     # "키워드": (None, None, "멘션 없는 응답 문구"),
     "!명령어": handle_keyword_list,
     "!근태": handle_attendance,
+    "내일정": handle_my_fitness_schedule,
     "생존신고": (5213822462, "홍 윤기", "생존신고 바람"),
     "고둥아": (None, None, "저 켜져 있어요."),
     "일정달력": (None, None, "https://gwangho.vercel.app/info/fitness"),

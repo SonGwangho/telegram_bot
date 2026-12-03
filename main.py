@@ -24,11 +24,15 @@ from commands import (
     us_stock_command,
     word_command,
 )
-from config import start_chat_id, stop_chat_id, telegram_token
+from config import admin_chat_id, start_chat_id, stop_chat_id, telegram_token
+from fitness_digest import run_daily_report
 from gemini import gemini_bot
 from reminder import ReminderService, SERVICE_KEY
 from service_restart import ServiceRestartError, ensure_restart_task
 from update_processor import OrderedUpdateProcessor
+
+
+FITNESS_DAILY_REPORT_TASK = "fitness_daily_report_task"
 
 
 async def post_init(application: Application) -> None:
@@ -47,9 +51,15 @@ async def post_init(application: Application) -> None:
         chat_id=start_chat_id,
         text="고둥이가 깨어났어요! 오늘도 잘 부탁해요.",
     )
+    if admin_chat_id:
+        application.bot_data[FITNESS_DAILY_REPORT_TASK] = asyncio.create_task(
+            run_daily_report(application.bot, admin_chat_id),
+            name="fitness-daily-report",
+        )
 
 
 async def post_stop(application: Application) -> None:
+    await stop_fitness_daily_report(application)
     reminder_service = application.bot_data.get(SERVICE_KEY)
     if reminder_service is not None:
         await reminder_service.stop()
@@ -60,10 +70,21 @@ async def post_stop(application: Application) -> None:
 
 
 async def post_shutdown(_application: Application) -> None:
+    await stop_fitness_daily_report(_application)
     reminder_service = _application.bot_data.get(SERVICE_KEY)
     if reminder_service is not None:
         await reminder_service.stop()
     await gemini_bot.close()
+
+
+async def stop_fitness_daily_report(application: Application) -> None:
+    task = application.bot_data.pop(FITNESS_DAILY_REPORT_TASK, None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 def main() -> None:

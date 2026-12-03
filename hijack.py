@@ -6,7 +6,6 @@ from datetime import datetime
 
 import requests
 from telegram import Message
-from telegram.constants import ChatType
 
 import fitness
 import storage
@@ -117,23 +116,14 @@ async def handle_my_fitness_schedule(message: Message) -> None:
     user = message.from_user
     if user is None or user.is_bot or message.sender_chat is not None:
         return
-    bot = message.get_bot()
-    if message.chat.type != ChatType.PRIVATE:
-        await fitness.send_plain_message(bot, message.chat_id, "봇과의 개인 채팅에서 내일정을 입력해 주세요.")
-        return
 
-    telegram_id = str(user.id)
     try:
-        registered = await asyncio.to_thread(fitness.find_registered_user, telegram_id)
-        if registered is None:
-            text = "먼저 /reg 이름 생년월일(YYYYMMDD)로 등록해 주세요."
-        else:
-            schedule = await asyncio.to_thread(fitness.fetch_latest_schedule, telegram_id)
-            text = fitness.format_schedule(schedule) if schedule else "예정된 일정이 없습니다."
-    except (fitness.FitnessScheduleError, OSError, ValueError) as error:
+        schedule = await asyncio.to_thread(fitness.fetch_latest_schedule, str(user.id))
+        text = fitness.format_schedule(schedule) if schedule else "예정된 일정이 없습니다."
+    except fitness.FitnessScheduleError as error:
         logger.warning("개인 일정 조회 실패 (%s)", type(error).__name__)
         text = "일정을 조회하지 못했습니다."
-    await fitness.send_plain_message(bot, message.chat_id, text)
+    await fitness.send_plain_message(message.get_bot(), message.chat_id, text)
 
 
 async def handle_url_shortening(message: Message, text: str) -> None:

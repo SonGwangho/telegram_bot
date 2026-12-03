@@ -119,10 +119,23 @@ async def handle_my_fitness_schedule(message: Message) -> None:
 
     try:
         schedule = await asyncio.to_thread(fitness.fetch_latest_schedule, str(user.id))
-        text = fitness.format_schedule(schedule) if schedule else "예정된 일정이 없습니다."
+        text = (
+            fitness.format_personal_schedule(user.full_name, schedule)
+            if schedule else "예정된 일정이 없습니다."
+        )
     except fitness.FitnessScheduleError as error:
         logger.warning("개인 일정 조회 실패 (%s)", type(error).__name__)
         text = "일정을 조회하지 못했습니다."
+    await fitness.send_plain_message(message.get_bot(), message.chat_id, text)
+
+
+async def handle_weekly_fitness_schedule(message: Message) -> None:
+    try:
+        week = await asyncio.to_thread(fitness.fetch_weekly_schedule)
+        text = fitness.format_weekly_schedule(week)
+    except fitness.FitnessScheduleError as error:
+        logger.warning("주간 일정 조회 실패 (%s)", type(error).__name__)
+        text = "이번 주 일정을 조회하지 못했습니다."
     await fitness.send_plain_message(message.get_bot(), message.chat_id, text)
 
 
@@ -224,6 +237,7 @@ KEYWORD_RESPONSES: dict[str, KeywordResponse | KeywordHandler] = {
     "!명령어": handle_keyword_list,
     "!근태": handle_attendance,
     "내일정": handle_my_fitness_schedule,
+    "이번주일정": handle_weekly_fitness_schedule,
     "생존신고": (5213822462, "홍 윤기", "생존신고 바람"),
     "고둥아": (None, None, "저 켜져 있어요."),
     "일정달력": (None, None, "https://gwangho.vercel.app/info/fitness"),

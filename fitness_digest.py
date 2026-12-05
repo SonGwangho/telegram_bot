@@ -10,7 +10,7 @@ from appointment import SEOUL_TIMEZONE
 
 logger = logging.getLogger(__name__)
 REPORT_HOUR = 8
-MAX_CONCURRENT_LOOKUPS = 4
+SHARED_AUTHOR = "모두"
 
 
 def next_report_time(now: datetime) -> datetime:
@@ -21,36 +21,31 @@ def next_report_time(now: datetime) -> datetime:
 
 async def send_daily_report(bot: Bot, chat_id: int | str, day: date) -> None:
     try:
-        users = await asyncio.to_thread(fitness.load_registered_users)
-    except (OSError, ValueError) as error:
-        logger.error("오늘 일정 사용자 목록 조회 실패 (%s)", type(error).__name__)
-        await fitness.send_plain_message(
-            bot, chat_id, f"{day} 오늘 일정\n\n사용자 목록을 조회하지 못했습니다."
-        )
+        week = await asyncio.to_thread(fitness.fetch_weekly_schedule)
+    except fitness.FitnessScheduleError as error:
+        logger.error("오늘 일정 조회 실패 (%s)", error)
         return
 
-    limit = asyncio.Semaphore(MAX_CONCURRENT_LOOKUPS)
-
-    async def lookup(telegram_id: str) -> fitness.FitnessSchedule | None:
-        async with limit:
-            return await asyncio.to_thread(fitness.fetch_latest_schedule, telegram_id)
-
-    schedules = await asyncio.gather(*(lookup(telegram_id) for telegram_id in users), return_exceptions=True)
     day_text = day.isoformat()
-    entries = []
-    failed = 0
-    for user, schedule in zip(users.values(), schedules):
-        if isinstance(schedule, BaseException):
-            failed += 1
-        elif schedule is not None and schedule.date == day_text:
-            entries.append(f"{user['name'].strip()}\n{fitness.format_schedule_details(schedule)}")
-
-    if not entries and not failed:
+    schedule = next((schedule for schedule in week.days if schedule.date == day_text), None)
+    if schedule is None:
         return
-    sections = [f"{day_text} 오늘 일정 ({len(entries)}명)", *entries]
-    if failed:
-        logger.warning("오늘 일정 조회 실패 (%d명)", failed)
-        sections.append(f"일정을 조회하지 못한 사용자 {failed}명")
+
+    memos_by_author: dict[str, list[str]] = {}
+    for memo in schedule.memos:
+        memos_by_author.setdefault(memo.author or SHARED_AUTHOR, []).append(memo.body)
+    shared_memos = memos_by_author.pop(SHARED_AUTHOR, [])
+    if not memos_by_author:
+        return
+
+    sections = [f"{day_text} 오늘 일정 ({len(memos_by_author)}명)"]
+    if schedule.is_unavailable:
+        sections.append("참석 불가")
+    elif schedule.is_available:
+        sections.append("참석 가능")
+    sections.extend("\n".join((author, *memos)) for author, memos in memos_by_author.items())
+    if shared_memos:
+        sections.append("\n".join((SHARED_AUTHOR, *shared_memos)))
     await fitness.send_plain_message(bot, chat_id, "\n\n".join(sections))
 
 

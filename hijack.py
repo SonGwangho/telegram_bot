@@ -236,7 +236,7 @@ KEYWORD_RESPONSES: dict[str, KeywordResponse | KeywordHandler] = {
     # "키워드": (None, None, "멘션 없는 응답 문구"),
     "!명령어": handle_keyword_list,
     "!근태": handle_attendance,
-    "!바보": (19960924, "김 소영", "바보"),
+    "!바보": (5178590142, "김 소영", "바보"),
     "내일정": handle_my_fitness_schedule,
     "이번주일정": handle_weekly_fitness_schedule,
     "생존신고": (5213822462, "홍 윤기", "생존신고 바람"),

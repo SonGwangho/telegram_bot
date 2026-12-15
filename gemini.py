@@ -19,6 +19,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from gemini_history_store import GeminiHistoryStore
+from openai_text import OpenAIRefusal, OpenAIText, SearchUnavailable, chat_search_mode
 from fortune import (
     FORTUNE_MAX_ATTEMPTS,
     FORTUNE_SIMILARITY_THRESHOLD,
@@ -27,11 +28,14 @@ from fortune import (
 )
 
 from config import (
+    ai_provider,
     gemini_api_key,
     gemini_backup_dir,
     gemini_data_file,
     gemini_model,
     gemini_model_lite,
+    openai_api_key,
+    openai_model,
 )
 
 
@@ -41,6 +45,7 @@ DEFAULT_DATA_FILE = "data/gemini_history.json"
 DEFAULT_BACKUP_DIR = "data/backups"
 API_ERROR_PREFIX = "제미나이 API 에러"
 CONFIG_ERROR_PREFIX = "제미나이 설정 에러"
+AI_ERROR_PREFIX = "AI 요청 오류"
 MAX_CHAT_RESPONSE_CHARS = 3_500
 MAX_FORTUNE_RESPONSE_CHARS = 1_000
 MAX_DAILY_RECOMMENDATION_RESPONSE_CHARS = 300
@@ -159,7 +164,7 @@ class EmptyGeminiResponse(RuntimeError):
 
 
 class GeminiBot:
-    """Gemini text generation helper with isolated local conversation history."""
+    """GPT 우선 생성과 Gemini 대체 호출에 같은 프롬프트와 대화 기록을 사용한다."""
 
     def __init__(
         self,
@@ -170,6 +175,7 @@ class GeminiBot:
         backup_dir: str | Path | None = None,
         *,
         client: Any | None = None,
+        openai: OpenAIText | None = None,
         max_history_records: int = 2_000,
     ) -> None:
         if max_history_records < 1:
@@ -183,6 +189,7 @@ class GeminiBot:
         self.max_history_records = max_history_records
 
         self._client = client
+        self._openai = openai
         self._client_lock = threading.Lock()
         self._history_store = GeminiHistoryStore(self.data_file)
         self.history_db_file = self._history_store.database_file
@@ -224,7 +231,7 @@ class GeminiBot:
 
     @staticmethod
     def is_error_response(text: str) -> bool:
-        return text.startswith((API_ERROR_PREFIX, CONFIG_ERROR_PREFIX))
+        return text.startswith((API_ERROR_PREFIX, CONFIG_ERROR_PREFIX, AI_ERROR_PREFIX))
 
     def generate_text(
         self,
@@ -241,18 +248,20 @@ class GeminiBot:
             metadata=metadata,
             history_limit=history_limit,
         )
-        return self._generate_sync(
-            prompt=normalized_prompt,
+        answer, model = self._generate_sync(
             contents=contents,
             requested_model=model_type,
+            use_openai=model_type is None,
+            web_search=chat_search_mode(normalized_prompt) if model_type is None else None,
             allow_lite_fallback=model_type is None,
             system_instruction=CHAT_SYSTEM_INSTRUCTION,
             temperature=0.4,
             max_output_tokens=1_024,
             max_response_chars=MAX_CHAT_RESPONSE_CHARS,
-            save=save,
-            metadata=metadata,
         )
+        if save and model:
+            self.save_record(prompt=normalized_prompt, response=answer, model=model, metadata=metadata)
+        return answer
 
     async def generate_text_async(
         self,
@@ -270,18 +279,23 @@ class GeminiBot:
             metadata=metadata,
             history_limit=history_limit,
         )
-        return await self._generate_async(
-            prompt=normalized_prompt,
+        answer, model = await self._generate_async(
             contents=contents,
             requested_model=model_type,
+            use_openai=model_type is None,
+            web_search=chat_search_mode(normalized_prompt) if model_type is None else None,
             allow_lite_fallback=model_type is None,
             system_instruction=CHAT_SYSTEM_INSTRUCTION,
             temperature=0.4,
             max_output_tokens=1_024,
             max_response_chars=MAX_CHAT_RESPONSE_CHARS,
-            save=save,
-            metadata=metadata,
         )
+        if save and model:
+            await asyncio.to_thread(
+                self.save_record, prompt=normalized_prompt, response=answer,
+                model=model, metadata=metadata,
+            )
+        return answer
 
     async def generate_summary_async(
         self,
@@ -291,8 +305,7 @@ class GeminiBot:
         max_response_chars: int,
     ) -> str:
         normalized_prompt = self._normalize_prompt(prompt)
-        return await self._generate_async(
-            prompt=normalized_prompt,
+        answer, _ = await self._generate_async(
             contents=[self._content("user", normalized_prompt)],
             requested_model=self.lite_model,
             allow_lite_fallback=False,
@@ -300,10 +313,9 @@ class GeminiBot:
             temperature=0.2,
             max_output_tokens=max_output_tokens,
             max_response_chars=max_response_chars,
-            save=False,
-            metadata=None,
             require_complete_response=True,
         )
+        return answer
 
     def generate_fortune(
         self,
@@ -333,6 +345,7 @@ class GeminiBot:
         )
         candidates = []
         best_answer, best_prompt, best_similarity = "", "", float("inf")
+        best_model = None
         for attempt in range(FORTUNE_MAX_ATTEMPTS if normalized_recent else 1):
             prompt = self.build_fortune_prompt(
                 name=name, birthdate=birthdate, question=question,
@@ -340,7 +353,7 @@ class GeminiBot:
                 style=style, scene=scene, structure=structure, ending=ending, date=date,
                 recent_fortunes=[*normalized_recent, *candidates], attempt=attempt,
             )
-            answer = self._generate_sync(**self._fortune_generation_args(prompt, record_metadata))
+            answer, model = self._generate_sync(**self._fortune_generation_args(prompt))
             if self.is_error_response(answer):
                 if best_answer:
                     break
@@ -348,13 +361,14 @@ class GeminiBot:
             similarity = fortune_similarity(answer, normalized_recent)
             if similarity < best_similarity:
                 best_answer, best_prompt, best_similarity = answer, prompt, similarity
+                best_model = model
             if similarity < FORTUNE_SIMILARITY_THRESHOLD:
                 break
             candidates.append(answer)
         if save and best_answer:
             self.save_record(
                 prompt=best_prompt, response=best_answer,
-                model=self.lite_model, metadata=record_metadata,
+                model=best_model, metadata=record_metadata,
             )
         return best_answer
 
@@ -386,6 +400,7 @@ class GeminiBot:
         )
         candidates = []
         best_answer, best_prompt, best_similarity = "", "", float("inf")
+        best_model = None
         for attempt in range(FORTUNE_MAX_ATTEMPTS if normalized_recent else 1):
             prompt = self.build_fortune_prompt(
                 name=name, birthdate=birthdate, question=question,
@@ -393,7 +408,7 @@ class GeminiBot:
                 style=style, scene=scene, structure=structure, ending=ending, date=date,
                 recent_fortunes=[*normalized_recent, *candidates], attempt=attempt,
             )
-            answer = await self._generate_async(**self._fortune_generation_args(prompt, record_metadata))
+            answer, model = await self._generate_async(**self._fortune_generation_args(prompt))
             if self.is_error_response(answer):
                 if best_answer:
                     break
@@ -401,21 +416,19 @@ class GeminiBot:
             similarity = await asyncio.to_thread(fortune_similarity, answer, normalized_recent)
             if similarity < best_similarity:
                 best_answer, best_prompt, best_similarity = answer, prompt, similarity
+                best_model = model
             if similarity < FORTUNE_SIMILARITY_THRESHOLD:
                 break
             candidates.append(answer)
         if save and best_answer:
             await asyncio.to_thread(
                 self.save_record, prompt=best_prompt, response=best_answer,
-                model=self.lite_model, metadata=record_metadata,
+                model=best_model, metadata=record_metadata,
             )
         return best_answer
 
-    def _fortune_generation_args(
-        self, prompt: str, metadata: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _fortune_generation_args(self, prompt: str) -> dict[str, Any]:
         return {
-            "prompt": prompt,
             "contents": [self._content("user", prompt)],
             "requested_model": self.lite_model,
             "allow_lite_fallback": False,
@@ -423,8 +436,6 @@ class GeminiBot:
             "temperature": 1.0,
             "max_output_tokens": 1_024,
             "max_response_chars": MAX_FORTUNE_RESPONSE_CHARS,
-            "save": False,
-            "metadata": metadata,
         }
 
     async def generate_daily_recommendation_async(
@@ -478,6 +489,7 @@ class GeminiBot:
         generated_candidates: list[str] = []
         best_answer = ""
         best_prompt = ""
+        best_model = None
         best_similarity = float("inf")
         attempt_count = (
             DAILY_RECOMMENDATION_MAX_ATTEMPTS if normalized_recent else 1
@@ -494,8 +506,7 @@ class GeminiBot:
                 recent_recommendations=comparison_pool,
                 attempt=attempt,
             )
-            answer = await self._generate_async(
-                prompt=prompt,
+            answer, model = await self._generate_async(
                 contents=[self._content("user", prompt)],
                 requested_model=self.lite_model,
                 allow_lite_fallback=False,
@@ -503,8 +514,6 @@ class GeminiBot:
                 temperature=0.95,
                 max_output_tokens=256,
                 max_response_chars=MAX_DAILY_RECOMMENDATION_RESPONSE_CHARS,
-                save=False,
-                metadata=record_metadata,
             )
             if self.is_error_response(answer):
                 if best_answer:
@@ -518,6 +527,7 @@ class GeminiBot:
             if history_similarity < best_similarity:
                 best_answer = answer
                 best_prompt = prompt
+                best_model = model
                 best_similarity = history_similarity
 
             candidate_similarity = self._max_daily_recommendation_similarity(
@@ -531,6 +541,7 @@ class GeminiBot:
             ):
                 best_answer = answer
                 best_prompt = prompt
+                best_model = model
                 break
 
             generated_candidates.append(answer)
@@ -540,15 +551,57 @@ class GeminiBot:
                 self.save_record,
                 prompt=best_prompt,
                 response=best_answer,
-                model=self.lite_model,
+                model=best_model,
                 metadata=record_metadata,
             )
         return best_answer
 
+    def _try_openai(
+        self,
+        contents: list[types.Content],
+        system_instruction: str,
+        max_output_tokens: int,
+        max_response_chars: int,
+        require_complete: bool = False,
+        web_search: str | None = None,
+    ) -> tuple[str, str | None] | None:
+        """None이면 Gemini로 넘긴다. (오류 문구, None)은 저장하거나 재시도하지 않는다."""
+        if self._openai is None:
+            return None
+        messages = [
+            {
+                "role": "assistant" if content.role == "model" else "user",
+                "content": "".join(part.text or "" for part in content.parts or []),
+            }
+            for content in contents
+        ]
+        try:
+            text = self._openai.generate(
+                messages, system_instruction, max_output_tokens, web_search=web_search
+            )
+        except OpenAIRefusal:
+            return f"{AI_ERROR_PREFIX} - 이 요청에는 답변할 수 없습니다.", None
+        except SearchUnavailable:
+            return self._search_error()
+        if text is None:
+            return None
+        if len(text) > max_response_chars:
+            if web_search and re.search(r"<https?://", text):
+                return self._search_error()
+            if require_complete:
+                logger.warning("OpenAI summary exceeded character limit")
+                return None
+            text = f"{text[: max_response_chars - 1].rstrip()}…"
+        return text, self._openai.model
+
+    def _search_error(self) -> tuple[str, None]:
+        if not self._openai:
+            return f"{AI_ERROR_PREFIX} - 현재 설정에서는 웹 검색을 사용할 수 없습니다.", None
+        return f"{AI_ERROR_PREFIX} - 웹에서 최신 정보를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.", None
+
     def _generate_sync(
         self,
         *,
-        prompt: str,
         contents: list[types.Content],
         requested_model: str | None,
         allow_lite_fallback: bool,
@@ -556,9 +609,19 @@ class GeminiBot:
         temperature: float,
         max_output_tokens: int,
         max_response_chars: int,
-        save: bool,
-        metadata: dict[str, Any] | None,
-    ) -> str:
+        use_openai: bool = True,
+        web_search: str | None = None,
+    ) -> tuple[str, str | None]:
+        if use_openai and self._openai:
+            result = self._try_openai(
+                contents, system_instruction, max_output_tokens, max_response_chars,
+                web_search=web_search,
+            )
+            if result is not None:
+                return result
+        if web_search == "required":
+            return self._search_error()
+
         try:
             models = self._model_candidates(
                 requested_model,
@@ -570,9 +633,8 @@ class GeminiBot:
                 max_output_tokens=max_output_tokens,
             )
         except GeminiConfigurationError as error:
-            return f"{CONFIG_ERROR_PREFIX} - {error}"
+            return f"{CONFIG_ERROR_PREFIX} - {error}", None
 
-        last_error: Exception | None = None
         for selected_model in models:
             try:
                 response = self.client.models.generate_content(
@@ -582,31 +644,21 @@ class GeminiBot:
                 )
                 text = self._extract_text(response, max_response_chars)
             except GeminiConfigurationError as error:
-                return f"{CONFIG_ERROR_PREFIX} - {error}"
+                return f"{CONFIG_ERROR_PREFIX} - {error}", None
             except genai_errors.APIError as error:
-                last_error = error
                 self._log_api_error(selected_model, error)
                 continue
             except Exception as error:
-                last_error = error
-                logger.exception("Gemini request failed: model=%s", selected_model)
+                logger.warning("Gemini request failed: %s", type(error).__name__)
                 break
 
-            if save:
-                self.save_record(
-                    prompt=prompt,
-                    response=text,
-                    model=selected_model,
-                    metadata=metadata,
-                )
-            return text
+            return text, selected_model
 
-        return f"{API_ERROR_PREFIX} - {last_error}"
+        return f"{API_ERROR_PREFIX} - 잠시 후 다시 시도해 주세요.", None
 
     async def _generate_async(
         self,
         *,
-        prompt: str,
         contents: list[types.Content],
         requested_model: str | None,
         allow_lite_fallback: bool,
@@ -614,10 +666,20 @@ class GeminiBot:
         temperature: float,
         max_output_tokens: int,
         max_response_chars: int,
-        save: bool,
-        metadata: dict[str, Any] | None,
+        use_openai: bool = True,
+        web_search: str | None = None,
         require_complete_response: bool = False,
-    ) -> str:
+    ) -> tuple[str, str | None]:
+        if use_openai and self._openai:
+            result = await asyncio.to_thread(
+                self._try_openai, contents, system_instruction, max_output_tokens,
+                max_response_chars, require_complete_response, web_search,
+            )
+            if result is not None:
+                return result
+        if web_search == "required":
+            return self._search_error()
+
         try:
             models = self._model_candidates(
                 requested_model,
@@ -629,9 +691,8 @@ class GeminiBot:
                 max_output_tokens=max_output_tokens,
             )
         except GeminiConfigurationError as error:
-            return f"{CONFIG_ERROR_PREFIX} - {error}"
+            return f"{CONFIG_ERROR_PREFIX} - {error}", None
 
-        last_error: Exception | None = None
         for selected_model in models:
             try:
                 response = await self.client.aio.models.generate_content(
@@ -643,27 +704,17 @@ class GeminiBot:
                     response, max_response_chars, require_complete=require_complete_response
                 )
             except GeminiConfigurationError as error:
-                return f"{CONFIG_ERROR_PREFIX} - {error}"
+                return f"{CONFIG_ERROR_PREFIX} - {error}", None
             except genai_errors.APIError as error:
-                last_error = error
                 self._log_api_error(selected_model, error)
                 continue
             except Exception as error:
-                last_error = error
-                logger.exception("Gemini async request failed: model=%s", selected_model)
+                logger.warning("Gemini async request failed: %s", type(error).__name__)
                 break
 
-            if save:
-                await asyncio.to_thread(
-                    self.save_record,
-                    prompt=prompt,
-                    response=text,
-                    model=selected_model,
-                    metadata=metadata,
-                )
-            return text
+            return text, selected_model
 
-        return f"{API_ERROR_PREFIX} - {last_error}"
+        return f"{API_ERROR_PREFIX} - 잠시 후 다시 시도해 주세요.", None
 
     @staticmethod
     def _normalize_recent_recommendations(
@@ -1156,12 +1207,14 @@ class GeminiBot:
     @staticmethod
     def _log_api_error(model: str, error: genai_errors.APIError) -> None:
         logger.warning(
-            "Gemini API error: model=%s code=%s status=%s error=%s",
+            "Gemini API error: model=%s code=%s status=%s",
             model,
             error.code,
             error.status,
-            error,
         )
 
 
-gemini_bot = GeminiBot()
+gemini_bot = GeminiBot(
+    openai=OpenAIText(openai_api_key, openai_model)
+    if ai_provider in ("openai", "gpt") and openai_api_key else None,
+)

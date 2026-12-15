@@ -21,6 +21,7 @@ from commands import (
     start_command,
     sum_command,
     uber_command,
+    usage_command,
     us_stock_command,
     word_command,
 )
@@ -102,6 +103,7 @@ def main() -> None:
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("r", r_command))
     application.add_handler(CommandHandler("restart", restart_command))
+    application.add_handler(CommandHandler("usage", usage_command))
     application.add_handler(CommandHandler("dday", dday_command))
     application.add_handler(CommandHandler("reg", register_command))
     application.add_handler(CommandHandler("bb", bb_command))

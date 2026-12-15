@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -42,6 +43,8 @@ from config import admin_chat_id
 from MyUtils import MyUtils
 from TelegramBot import TelegramBot
 from gemini import gemini_bot
+from openai_text import source_host
+from openai_usage import usage_report
 import baseball_service
 import hijack
 import myService
@@ -80,6 +83,19 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         chat_id=update.effective_chat.id,
         text="안녕하세요. 텔레그램 봇이 시작되었습니다.",
     )
+
+
+async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not admin_user_id or user is None or str(user.id) != admin_user_id.strip():
+        return
+    try:
+        report = await asyncio.to_thread(usage_report)
+    except (OSError, sqlite3.Error):
+        logger.exception("Failed to load OpenAI usage")
+        report = "OpenAI 사용량 기록을 불러오지 못했습니다."
+    # 그룹에서 호출해도 비용은 관리자 본인의 개인 채팅에만 보낸다.
+    await telegram_bot.send_message(chat_id=user.id, text=report, parse_mode=None)
 
 
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -815,6 +831,22 @@ async def fortune_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode=None,
     )
 
+def _chat_html(answer: str) -> str:
+    """인용 링크만 HTML로 변환하고 답변 본문과 링크 속성은 이스케이프한다."""
+    parts = []
+    position = 0
+    for match in re.finditer(r"<(https?://[^\s<>]+)>", answer):
+        url = match.group(1)
+        host = source_host(url)
+        if not host:
+            continue
+        parts.append(html.escape(answer[position:match.start()]))
+        parts.append(f'<a href="{html.escape(url)}">[{html.escape(host.removeprefix("www."))} ↗]</a>')
+        position = match.end()
+    parts.append(html.escape(answer[position:]))
+    return "".join(parts)
+
+
 async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = str(update.effective_user.id)
     chat_id = str(update.effective_chat.id)
@@ -885,7 +917,8 @@ async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     answer = await gemini_bot.generate_text_async(question, metadata=metadata)
     await telegram_bot.send_message(
         chat_id=update.effective_chat.id,
-        text=answer,
+        text=_chat_html(answer),
+        parse_mode="HTML",
     )
 
 async def urlShortening_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

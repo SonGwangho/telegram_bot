@@ -19,7 +19,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from gemini_history_store import GeminiHistoryStore
-from openai_text import OpenAIRefusal, OpenAIText, SearchUnavailable, chat_search_mode
+from openai_text import OpenAIRefusal, OpenAIText, SearchUnavailable
 from fortune import (
     FORTUNE_MAX_ATTEMPTS,
     FORTUNE_SIMILARITY_THRESHOLD,
@@ -91,20 +91,11 @@ DAILY_RECOMMENDATION_QUOTE_CATEGORIES = (
 )
 
 CHAT_SYSTEM_INSTRUCTION = """
-# 사용자 정보
-- 사용자는 시스템 엔지니어이자 개발자이자 코더이다.
-- 사용자는 한국에 산다.
-- 사용자는 20대 후반에서 30대 중반까지 분포한다.
-
-# 너는 텔레그램 봇에서 동작하는 한국어 AI 도우미다.
-- 사용자의 질문 의도를 먼저 파악하고 핵심부터 답한다.
-- 사실과 추정을 구분하고, 확실하지 않은 내용은 모른다고 말한다.
-- 이전 대화는 맥락으로만 참고하고 현재 질문을 우선한다.
-- 반드시 HTML 태그, 마크다운 문법을 활용한 강조 없이 600자 이내의 일반 텍스트로 답한다.
-- 사용자 정보를 가볍게 참고하여 답한다.
-- 질문이 불분명하면 추가 질문을 통해 명확히 한다.
-- 대답을 가능한 유머러스하고 따뜻하게 한다.
-- 반드시 문장을 완성한다.
+너는 텔레그램에서 대화하는 AI 도우미다. 사용자의 언어와 말투에 맞춰 자연스럽게 답한다.
+이전 대화의 맥락과 정정을 반영하되 현재 요청을 우선한다. 꼭 필요한 정보가 부족할 때만 되묻는다.
+간단한 질문에는 짧게 답하고, 복잡한 질문은 필요한 만큼 단계와 예시를 들어 설명한다.
+사실과 추정을 구분하고, 최신 정보를 확인할 수 없으면 그 점을 알린다. 확인하지 않은 출처를 만들지 않는다.
+텔레그램에서 읽기 좋게 줄바꿈과 목록을 활용하고 HTML 태그나 마크다운 꾸밈은 쓰지 않는다.
 """.strip()
 
 SUMMARY_SYSTEM_INSTRUCTION = """
@@ -252,7 +243,7 @@ class GeminiBot:
             contents=contents,
             requested_model=model_type,
             use_openai=model_type is None,
-            web_search=chat_search_mode(normalized_prompt) if model_type is None else None,
+            web_search=model_type is None,
             allow_lite_fallback=model_type is None,
             system_instruction=CHAT_SYSTEM_INSTRUCTION,
             temperature=0.4,
@@ -283,7 +274,7 @@ class GeminiBot:
             contents=contents,
             requested_model=model_type,
             use_openai=model_type is None,
-            web_search=chat_search_mode(normalized_prompt) if model_type is None else None,
+            web_search=model_type is None,
             allow_lite_fallback=model_type is None,
             system_instruction=CHAT_SYSTEM_INSTRUCTION,
             temperature=0.4,
@@ -563,7 +554,7 @@ class GeminiBot:
         max_output_tokens: int,
         max_response_chars: int,
         require_complete: bool = False,
-        web_search: str | None = None,
+        web_search: bool = False,
     ) -> tuple[str, str | None] | None:
         """None이면 Gemini로 넘긴다. (오류 문구, None)은 저장하거나 재시도하지 않는다."""
         if self._openai is None:
@@ -577,27 +568,22 @@ class GeminiBot:
         ]
         try:
             text = self._openai.generate(
-                messages, system_instruction, max_output_tokens, web_search=web_search
+                messages, system_instruction, 3_072 if web_search else max_output_tokens,
+                web_search=web_search,
             )
         except OpenAIRefusal:
             return f"{AI_ERROR_PREFIX} - 이 요청에는 답변할 수 없습니다.", None
         except SearchUnavailable:
-            return self._search_error()
+            return f"{AI_ERROR_PREFIX} - 웹 검색을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.", None
         if text is None:
             return None
-        if len(text) > max_response_chars:
-            if web_search and re.search(r"<https?://", text):
-                return self._search_error()
+        # /chat은 전송 시 링크와 본문을 보존해 여러 메시지로 나눈다.
+        if not web_search and len(text) > max_response_chars:
             if require_complete:
                 logger.warning("OpenAI summary exceeded character limit")
                 return None
             text = f"{text[: max_response_chars - 1].rstrip()}…"
         return text, self._openai.model
-
-    def _search_error(self) -> tuple[str, None]:
-        if not self._openai:
-            return f"{AI_ERROR_PREFIX} - 현재 설정에서는 웹 검색을 사용할 수 없습니다.", None
-        return f"{AI_ERROR_PREFIX} - 웹에서 최신 정보를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.", None
 
     def _generate_sync(
         self,
@@ -610,7 +596,7 @@ class GeminiBot:
         max_output_tokens: int,
         max_response_chars: int,
         use_openai: bool = True,
-        web_search: str | None = None,
+        web_search: bool = False,
     ) -> tuple[str, str | None]:
         if use_openai and self._openai:
             result = self._try_openai(
@@ -619,8 +605,6 @@ class GeminiBot:
             )
             if result is not None:
                 return result
-        if web_search == "required":
-            return self._search_error()
 
         try:
             models = self._model_candidates(
@@ -667,7 +651,7 @@ class GeminiBot:
         max_output_tokens: int,
         max_response_chars: int,
         use_openai: bool = True,
-        web_search: str | None = None,
+        web_search: bool = False,
         require_complete_response: bool = False,
     ) -> tuple[str, str | None]:
         if use_openai and self._openai:
@@ -677,8 +661,6 @@ class GeminiBot:
             )
             if result is not None:
                 return result
-        if web_search == "required":
-            return self._search_error()
 
         try:
             models = self._model_candidates(

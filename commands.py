@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 
 from appointment import (
     AppointmentFetchError,
+    SEOUL_TIMEZONE,
     fetch_next_appointment,
     format_dday_message,
     seoul_today,
@@ -30,6 +31,7 @@ from adjustment import (
 )
 from chat_history import (
     ChatHistoryError,
+    MAX_FORMATTED_SUMMARY_CHARS,
     MAX_MESSAGES_PER_CHAT,
     format_chat_summary,
     get_recent_chat_messages,
@@ -831,20 +833,43 @@ async def fortune_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode=None,
     )
 
-def _chat_html(answer: str) -> str:
-    """인용 링크만 HTML로 변환하고 답변 본문과 링크 속성은 이스케이프한다."""
+def _asks_korean_time(question: str) -> bool:
+    # 해외 시각, 약속 시간, 시간대 변환 등은 대화 맥락과 함께 모델에 보낸다.
+    compact = re.sub(r"\s+", "", question).rstrip("?？!.~")
+    return bool(re.fullmatch(
+        r"(?:지금|현재)?(?:(?:한국|서울)(?:은|이|시간(?:으로)?|시각(?:으로)?)?)?"
+        r"(?:지금|현재)?몇시(?:몇분)?(?:야|이야|지|죠|니|인가요|예요|에요|입니까|인지알려줘)?"
+        r"|(?:지금|현재|한국|서울)(?:시간|시각)(?:은|이|을)?(?:좀)?(?:알려줘|알려주세요)?",
+        compact,
+    ))
+
+
+def _chat_html_parts(answer: str) -> list[str]:
+    """텔레그램에 표시될 길이로 나누고 링크와 이스케이프된 문자는 통째로 보낸다."""
+    messages = []
     parts = []
-    position = 0
-    for match in re.finditer(r"<(https?://[^\s<>]+)>", answer):
+    units = 0
+    for match in re.finditer(r"<(https?://[^\s<>]+)>|[^\s<]+|<|\s+", answer):
         url = match.group(1)
-        host = source_host(url)
-        if not host:
+        host = source_host(url) if url else None
+        token = f'[{host.removeprefix("www.")} ↗]' if host else match.group()
+        size = len(token.encode("utf-16-le")) // 2
+        if units + size > MAX_FORMATTED_SUMMARY_CHARS:
+            message = "".join(parts).strip()
+            if message:
+                messages.append(message)
+            parts = []
+            units = 0
+        if size > MAX_FORMATTED_SUMMARY_CHARS:
+            messages.extend(html.escape(piece) for piece in split_chat_summary(token))
             continue
-        parts.append(html.escape(answer[position:match.start()]))
-        parts.append(f'<a href="{html.escape(url)}">[{html.escape(host.removeprefix("www."))} ↗]</a>')
-        position = match.end()
-    parts.append(html.escape(answer[position:]))
-    return "".join(parts)
+        escaped = html.escape(token)
+        parts.append(f'<a href="{html.escape(url)}">{escaped}</a>' if host else escaped)
+        units += size
+    message = "".join(parts).strip()
+    if message:
+        messages.append(message)
+    return messages
 
 
 async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -894,6 +919,15 @@ async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
+    if _asks_korean_time(question):
+        now = datetime.now(SEOUL_TIMEZONE)
+        await telegram_bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"지금 한국 시간으로 {now:%H시 %M분}이에요.",
+            parse_mode=None,
+        )
+        return
+
     cache = await asyncio.to_thread(storage.get_or_create, "chat_cache")
 
     user_cache = cache.setdefault(user_id, {})
@@ -915,11 +949,14 @@ async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     await telegram_bot.send_chat_action(update.effective_chat.id)
     answer = await gemini_bot.generate_text_async(question, metadata=metadata)
-    await telegram_bot.send_message(
-        chat_id=update.effective_chat.id,
-        text=_chat_html(answer),
-        parse_mode="HTML",
-    )
+    for part in _chat_html_parts(answer):
+        sent = await telegram_bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=part,
+            parse_mode="HTML",
+        )
+        if sent is None:
+            break
 
 async def urlShortening_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await telegram_bot.send_chat_action(update.effective_chat.id)
